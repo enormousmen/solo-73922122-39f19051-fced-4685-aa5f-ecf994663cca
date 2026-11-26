@@ -1,0 +1,32 @@
+# 测温终端联调端口池调度台
+# 启动： docker compose up --build
+# 页面： http://localhost:8000
+services:
+  thermo-console:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: thermo-port-console:1.0
+    container_name: thermo-port-console
+    init: true
+    environment:
+      # 可配置端口池：逗号分隔，支持 a-b 区间
+      PORT_POOL: "39610-39619"
+      BIND_HOST: "0.0.0.0"
+      PROBE_HOST: "127.0.0.1"
+      READY_TIMEOUT: "10"
+      VERIFY_TIMEOUT: "5"
+      STOP_GRACE: "4"
+      WEB_PORT: "8000"
+    ports:
+      - "8000:8000"
+      # 端口池整段映射：TCP 用于探活，UDP 用于终端上报
+      - "39610-39619:39610-39619/tcp"
+      - "39610-39619:39610-39619/udp"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).status == 200 else 1)"]
+      interval: 10s
+      timeout: 4s
+      retries: 5
+      start_period: 6s

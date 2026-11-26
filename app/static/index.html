@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>测温终端联调 · 端口池调度台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🌡️</text></svg>" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">🌡️</span>
+      <div>
+        <h1>测温终端联调 · 端口池调度台</h1>
+        <p class="subtitle">每套环境一个端口号：<b>UDP</b> 收上报 · <b>TCP</b> 查探活 · 两路实测回报实例号后才交付端口</p>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <span id="health-pill" class="pill pill-unknown">连接中…</span>
+      <button id="refresh-btn" class="btn btn-ghost" title="立即刷新">⟳ 刷新</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- 左列：演示操作 + 端口池 -->
+    <section class="col col-side">
+      <div class="panel">
+        <h2>🎬 网页演示脚本</h2>
+
+        <div class="demo-card">
+          <h3>① 单路占用 → 冲突 → 释放另一侧 → 换端口</h3>
+          <p class="hint">先在端口池首个空闲端口上只占用一路（模拟外部程序），再启动环境。</p>
+          <div class="btn-row">
+            <button class="btn btn-warn" data-action="demo-conflict" data-proto="tcp" data-order="udp-first">
+              占用 TCP（UDP 先绑）并启动
+            </button>
+            <button class="btn btn-warn outline" data-action="demo-conflict" data-proto="udp" data-order="tcp-first">
+              占用 UDP（TCP 先绑）并启动
+            </button>
+          </div>
+        </div>
+
+        <div class="demo-card">
+          <h3>② 并行启动（慢的继续等，快的先成功）</h3>
+          <p class="hint">一次并行拉起 3 份，其中“慢启动份”延迟 3 秒绑定。</p>
+          <div class="btn-row">
+            <button class="btn btn-primary" data-action="demo-parallel">⚡ 并行启动 3 份</button>
+          </div>
+        </div>
+
+        <div class="demo-card">
+          <h3>③ 失败 / 超时后，端口归还并重用</h3>
+          <p class="hint">先造一份注定失败的接收器，确认回收与归还后，用<b>同一个端口</b>再起一份成功的。</p>
+          <div class="btn-row">
+            <button class="btn btn-danger" data-action="demo-reuse" data-mode="hang">超时挂起 → 重用</button>
+            <button class="btn btn-danger outline" data-action="demo-reuse" data-mode="crash">启动崩溃 → 重用</button>
+          </div>
+          <p id="demo-orchestrate-status" class="orchestrate-status" hidden></p>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>🚀 手动启动环境</h2>
+        <form id="start-form" class="form-grid">
+          <label>指定端口（可空=自动）
+            <select name="port" id="start-port-select">
+              <option value="">自动选择</option>
+            </select>
+          </label>
+          <label>绑定顺序
+            <select name="bind_order">
+              <option value="udp-first">UDP 先绑 / TCP 后绑</option>
+              <option value="tcp-first">TCP 先绑 / UDP 后绑</option>
+            </select>
+          </label>
+          <label>模拟慢启动(秒)
+            <input name="ready_delay" type="number" min="0" max="30" step="0.5" value="0" />
+          </label>
+          <label>故障模式
+            <select name="fail_mode">
+              <option value="">无</option>
+              <option value="crash">启动即崩溃</option>
+              <option value="hang">挂起直到超时</option>
+            </select>
+          </label>
+          <label>就绪超时(秒，可空)
+            <input name="ready_timeout" type="number" min="0.5" max="60" step="0.5" placeholder="默认 10" />
+          </label>
+          <button type="submit" class="btn btn-primary">启动一份接收器</button>
+        </form>
+      </div>
+
+      <div class="panel">
+        <h2>🔌 手动制造单路占用</h2>
+        <form id="occupy-form" class="form-inline">
+          <select name="proto">
+            <option value="tcp">仅占用 TCP</option>
+            <option value="udp">仅占用 UDP</option>
+            <option value="both">TCP+UDP 都占</option>
+          </select>
+          <select name="port" id="occupy-port-select">
+            <option value="">自动选端口</option>
+          </select>
+          <button type="submit" class="btn btn-warn">占用</button>
+        </form>
+        <div id="occupier-list" class="occupier-list"></div>
+      </div>
+    </section>
+
+    <!-- 中列：端口池 + 实例 -->
+    <section class="col col-main">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>🧩 可配置端口池</h2>
+          <span id="pool-spec" class="code-chip"></span>
+        </div>
+        <div id="port-pool" class="port-pool"></div>
+        <div class="legend">
+          <span><i class="dot dot-free"></i>空闲</span>
+          <span><i class="dot dot-allocated"></i>启动/占用中</span>
+          <span><i class="dot dot-delivered"></i>已交付</span>
+          <span><i class="dot dot-occupied"></i>外部单路占用</span>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>📡 环境 / 接收器实例</h2>
+          <span id="instance-counts" class="counts"></span>
+        </div>
+        <div id="instance-list" class="instance-list">
+          <p class="empty-hint">还没有实例。点左侧「并行启动 3 份」或任一演示按钮开始。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 右列：全局事件流 -->
+    <section class="col col-log">
+      <div class="panel log-panel">
+        <div class="panel-head">
+          <h2>📜 调度事件流</h2>
+          <label class="autoscroll"><input type="checkbox" id="autoscroll" checked /> 自动滚动</label>
+        </div>
+        <div id="event-log" class="event-log"></div>
+      </div>
+    </section>
+  </main>
+
+  <template id="instance-card-template">
+    <article class="instance-card" data-id="">
+      <header class="ic-head">
+        <div class="ic-title">
+          <span class="ic-seq"></span>
+          <span class="ic-name"></span>
+          <code class="ic-id"></code>
+        </div>
+        <span class="state-badge"></span>
+      </header>
+
+      <div class="ic-port-row">
+        <div class="delivered-port">
+          <span class="dp-label">交付端口</span>
+          <span class="dp-value">—</span>
+        </div>
+        <div class="ic-meta"></div>
+      </div>
+
+      <div class="verify-row"></div>
+      <div class="attempts"></div>
+
+      <div class="report-box">
+        <div class="report-actions">
+          <input class="report-temp" type="number" placeholder="温度 ℃" step="0.1" data-focus-key="temp" />
+          <input class="report-msg" type="text" placeholder="备注（可选）" maxlength="200" data-focus-key="msg" />
+          <button class="btn btn-small btn-primary" data-action="send-report">📤 发一条 UDP 上报</button>
+          <button class="btn btn-small" data-action="stop">■ 停止并归还端口</button>
+          <button class="btn btn-small btn-ghost" data-action="dismiss" hidden>清除记录</button>
+        </div>
+        <div class="reports"></div>
+      </div>
+
+      <details class="ic-events">
+        <summary>实例事件 / 接收器日志</summary>
+        <div class="ic-event-list"></div>
+      </details>
+
+      <p class="ic-error" hidden></p>
+    </article>
+  </template>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
