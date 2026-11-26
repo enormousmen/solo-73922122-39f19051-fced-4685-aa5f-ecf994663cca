@@ -69,10 +69,17 @@ def wait_port_free(client: httpx.Client, port: int, timeout: float = 10.0) -> bo
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         for p in client.get("/api/state").json()["ports"]:
-            if p["port"] == port and not p["owner_instance"]:
+            if p["port"] == port and not p["owner_instance"] and p["state"] != "frozen":
                 return True
         time.sleep(0.2)
     return False
+
+
+def port_state(client: httpx.Client, port: int) -> dict:
+    for p in client.get("/api/state").json()["ports"]:
+        if p["port"] == port:
+            return p
+    raise AssertionError(f"端口 {port} 不在快照中")
 
 
 def run_checks(base_url: str) -> None:
@@ -192,6 +199,76 @@ def run_checks(base_url: str) -> None:
             st_data = st.json()
             check("手动停止返回 stopped 且已结算", st.status_code == 200 and st_data["state"] == "stopped" and st_data["settled"])
             check("停止返回时端口已归还", wait_port_free(client, rec["delivered_port"]), f":{rec['delivered_port']}")
+
+            # 6. 延迟退出：清除卡片后冻结仍保持，确认退出后自动归还并重用
+            #
+            # 只有调度器“确认不了进程退出”时才会冻结。在允许发信号的普通环境里
+            # SIGKILL 总能生效，这条路径不会出现；此时如实标注为“本环境未触发”。
+            snap = client.get("/api/state").json()
+            freeze_port = next((p["port"] for p in snap["ports"] if p["state"] == "free"), None)
+            check("存在可用于延迟退出演示的空闲端口", freeze_port is not None, f":{freeze_port}")
+            if freeze_port is not None:
+                late = client.post(
+                    "/api/instances",
+                    json={
+                        "port": freeze_port,
+                        "fail_mode": "hang",
+                        "ready_timeout": 1,
+                        "exit_delay": 8,
+                        "name": "巡检-延迟退出份",
+                    },
+                ).json()
+                created_ids.append(late["id"])
+                late = wait_instance(client, late["id"], {"reap_lost", "timeout"}, timeout=20)
+                if late["state"] == "reap_lost":
+                    info = port_state(client, freeze_port)
+                    check(
+                        "退出未确认时端口标记为冻结",
+                        info["state"] == "frozen" and info["frozen_owner"] == late["id"],
+                        f"state={info['state']}",
+                    )
+                    deleted = client.delete(f"/api/instances/{late['id']}")
+                    check("可清除冻结实例卡片", deleted.status_code == 200)
+                    created_ids.remove(late["id"])
+                    info = port_state(client, freeze_port)
+                    check(
+                        "清除卡片后端口仍为冻结（不会被当成空闲）",
+                        info["state"] == "frozen" and info["frozen_owner"] == late["id"],
+                        f"state={info['state']}",
+                    )
+                    blocked = client.post("/api/instances", json={"port": freeze_port, "name": "巡检-指定冻结端口"})
+                    check(
+                        "指定冻结端口启动被拒绝(409)",
+                        blocked.status_code == 409 and "冻结" in blocked.json().get("detail", ""),
+                        f"HTTP {blocked.status_code}",
+                    )
+                    auto = client.post("/api/instances", json={"name": "巡检-自动分配跳过冻结"})
+                    created_ids.append(auto.json()["id"])
+                    auto_done = wait_instance(client, auto.json()["id"], {"ready"}, timeout=20)
+                    check(
+                        "自动分配跳过冻结端口，其他端口照常可用",
+                        auto_done["delivered_port"] not in (None, freeze_port),
+                        f"auto={auto_done['delivered_port']} frozen={freeze_port}",
+                    )
+                    check("确认退出前冻结端口仍冻结", port_state(client, freeze_port)["state"] == "frozen")
+                    released = wait_port_free(client, freeze_port, timeout=20)
+                    check("子进程确认退出后（卡片已清除）冻结端口自动归还", released, f":{freeze_port}")
+                    again = client.post("/api/instances", json={"port": freeze_port, "name": "巡检-冻结归还后重用"})
+                    check("归还后用同一端口启动被接受", again.status_code == 201, again.text[:120])
+                    if again.status_code == 201:
+                        created_ids.append(again.json()["id"])
+                        again_done = wait_instance(client, again.json()["id"], {"ready"}, timeout=20)
+                        check(
+                            "归还端口被新实例成功交付",
+                            again_done["delivered_port"] == freeze_port and again_done["verification"]["ok"],
+                            f":{freeze_port}",
+                        )
+                else:
+                    check(
+                        "本环境允许信号，SIGKILL 直接确认退出，未触发冻结路径（跳过冻结用例）",
+                        True,
+                        f"state={late['state']}",
+                    )
 
         finally:
             # 清理本次创建的所有实例与占用

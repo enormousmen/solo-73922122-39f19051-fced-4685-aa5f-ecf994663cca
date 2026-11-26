@@ -1,4 +1,4 @@
-"""FastAPI HTTP 层冒烟：首页、健康检查、完整冲突流程、失败重用。"""
+"""FastAPI HTTP 层冒烟：首页、健康检查、完整冲突流程、失败重用、冻结端口。"""
 from __future__ import annotations
 
 import time
@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from app.main import create_app
 from tests.helpers import find_free_ports, make_settings
+from tests.test_frozen_port import simulate_unkillable
 
 
 @pytest.fixture()
@@ -110,3 +111,63 @@ def test_api_validation_errors(client: TestClient):
 
     r = client.post("/api/instances/does-not-exist/stop")
     assert r.status_code == 404
+
+
+def test_api_clear_card_keeps_frozen_port_and_rejects_targeted_start():
+    """清除退出未确认的卡片后：端口仍冻结、指定启动被拒、自动分配跳过。"""
+    ports = find_free_ports(4)
+    app = create_app(make_settings(ports, stop_grace=0.2, kill_wait=0.3))
+    with TestClient(app) as client:
+        mgr = app.state.manager
+        with simulate_unkillable(mgr):
+            created = client.post(
+                "/api/instances",
+                json={"fail_mode": "hang", "ready_timeout": 0.6, "name": "HTTP冻结份"},
+            )
+            iid = created.json()["id"]
+            rec = _wait(client, iid, {"reap_lost"}, timeout=10)
+        port = rec["port"]
+        assert port is not None
+        rt = mgr._runtime[iid]  # 卡片清除后 _runtime 记录会移除，先取好引用
+
+        state = client.get("/api/state").json()
+        frozen = next(p for p in state["ports"] if p["port"] == port)
+        assert frozen["state"] == "frozen"
+
+        # 清除卡片
+        assert client.delete(f"/api/instances/{iid}").status_code == 200
+        state = client.get("/api/state").json()
+        assert not any(i["id"] == iid for i in state["instances"])
+        frozen = next(p for p in state["ports"] if p["port"] == port)
+        assert frozen["state"] == "frozen", frozen
+        assert frozen["frozen_owner"] == iid
+
+        # 指定冻结端口启动 -> 409
+        bad = client.post("/api/instances", json={"port": port, "name": "指定冻结端口"})
+        assert bad.status_code == 409
+        assert "冻结" in bad.json()["detail"]
+        frozen = next(p for p in client.get("/api/state").json()["ports"] if p["port"] == port)
+        assert frozen["state"] == "frozen"
+
+        # 自动分配跳过冻结端口，其余端口照常可用
+        auto = client.post("/api/instances", json={"name": "HTTP自动分配份"})
+        assert auto.status_code == 201
+        ok = _wait(client, auto.json()["id"], {"ready"})
+        assert ok["delivered_port"] != port
+
+        # 确认子进程退出（卡片已清除）：后台看护自动归还
+        client.portal.call(mgr._cooperative_close_stdin, rt.proc)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            info = next(p for p in client.get("/api/state").json()["ports"] if p["port"] == port)
+            if info["state"] == "free":
+                break
+            time.sleep(0.1)
+        assert info["state"] == "free", info
+        assert info["owner_instance"] is None and info["frozen_owner"] is None
+
+        # 归还后可用该端口启动新实例
+        good = client.post("/api/instances", json={"port": port, "name": "HTTP归还后重用"})
+        assert good.status_code == 201
+        good_rec = _wait(client, good.json()["id"], {"ready"})
+        assert good_rec["delivered_port"] == port

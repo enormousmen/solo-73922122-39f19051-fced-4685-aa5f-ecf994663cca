@@ -153,8 +153,12 @@ function renderPortPool(ports) {
         allocated: p.owner_state === "ready" ? "使用中" : "启动中",
         delivered: "已交付",
         occupied: "被占用",
+        frozen: "冻结·退出未确认",
       }[p.state];
-      return `<div class="port-chip ${esc(p.state)}" title="${esc(p.owner_name || "")}">
+      const title = p.state === "frozen"
+        ? `上一实例${p.frozen_name ? `（${p.frozen_name}）` : ""}接收器退出未确认，确认退出前不分配`
+        : (p.owner_name || "");
+      return `<div class="port-chip ${esc(p.state)}" title="${esc(title)}">
         <span class="p-num">${p.port}</span>
         <span class="p-state">${stateText}</span>
         ${proto ? `<span class="p-proto">⚠ ${proto}</span>` : ""}
@@ -183,10 +187,12 @@ function renderPortSelects(d) {
     '<option value="">自动选择</option>' +
     d.ports
       .map((p) => {
+        const frozen = p.state === "frozen";
         const owned = !!p.owner_instance;
         const occ = p.occupier_protos.length ? ` ⚠${p.occupier_protos.join("/").toUpperCase()}占用` : "";
+        const frozenTag = frozen ? " 🔒冻结（退出未确认）" : "";
         const owner = p.owner_name ? ` · ${p.owner_name}` : "";
-        return `<option value="${p.port}" ${owned ? "disabled" : ""}>${p.port}${occ}${owner}</option>`;
+        return `<option value="${p.port}" ${owned || frozen ? "disabled" : ""}>${p.port}${frozenTag}${occ}${owner}</option>`;
       })
       .join("");
   startSel.value = startVal;
@@ -275,6 +281,7 @@ function attemptView(a) {
     delivered: ["✓", "delivered"],
     crashed: ["✗", "crashed"],
     readiness_timeout: ["⏱", "readiness_timeout"],
+    reap_lost: ["🔒", "reap_lost"],
     verify_failed: ["✗", "verify_failed"],
     spawn_failed: ["✗", "spawn_failed"],
     stopped: ["■", "stopped"],
@@ -299,6 +306,8 @@ function attemptView(a) {
     detail = esc(a.error || "");
   } else if (a.state === "readiness_timeout") {
     title = `端口 ${a.port}：就绪超时，已强杀回收（code=${a.exit_code}）`;
+  } else if (a.state === "reap_lost") {
+    title = `端口 ${a.port}：退出未确认，端口冻结不分配（等进程真正退出后自动归还）`;
   } else if (a.state === "verify_failed") {
     title = `端口 ${a.port}：两路实测未通过（code=${a.exit_code}）`;
   } else if (a.state === "spawn_failed") {
@@ -363,7 +372,7 @@ function renderInstances(instances) {
       dp.className = "dp-value pending";
       dp.style.color = "#f87171";
     } else if (["failed", "timeout", "stopped"].includes(rec.state)) {
-      dp.textContent = "端口已归还";
+      dp.textContent = rec.port ? `端口 ${rec.port} 已归还` : "端口已归还";
       dp.className = "dp-value pending";
       dp.style.color = "";
     } else if (rec.port) {

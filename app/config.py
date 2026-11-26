@@ -61,6 +61,8 @@ class Settings:
     ready_timeout: float = 10.0
     verify_timeout: float = 5.0
     stop_grace: float = 4.0
+    # SIGKILL 之后等待 exit_task 确认退出的时限；超时即判定“退出未确认”并冻结端口
+    kill_wait: float = 5.0
     python_executable: str = sys.executable
     receiver_script: Path = RECEIVER_SCRIPT
 
@@ -79,4 +81,5 @@ def load_settings() -> Settings:
         ready_timeout=_env_float("READY_TIMEOUT", 10.0),
         verify_timeout=_env_float("VERIFY_TIMEOUT", 5.0),
         stop_grace=_env_float("STOP_GRACE", 4.0),
+        kill_wait=_env_float("KILL_WAIT", 5.0),
     )

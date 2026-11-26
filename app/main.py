@@ -22,6 +22,7 @@ class StartInstanceRequest(BaseModel):
     ready_delay: float = Field(default=0.0, ge=0.0, le=30.0)
     fail_mode: Literal["crash", "hang"] | None = None
     ready_timeout: float | None = Field(default=None, ge=0.5, le=60.0)
+    exit_delay: float = Field(default=0.0, ge=0.0, le=30.0, description="收到停止后延迟退出秒数（模拟退出未确认）")
     name: str | None = Field(default=None, max_length=80)
 
 
@@ -75,6 +76,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         mgr = manager()
         if req.port is not None and req.port not in mgr.pool.ports:
             raise HTTPException(status_code=400, detail=f"端口 {req.port} 不在端口池 {mgr.pool.ports} 内")
+        if req.port is not None and mgr.pool.frozen_of(req.port) is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"端口 {req.port} 因上一实例接收器退出未确认仍处于冻结状态，"
+                    f"确认退出前不能指定该端口启动"
+                ),
+            )
         if req.port is not None and mgr.pool.owner_of(req.port) is not None:
             raise HTTPException(status_code=409, detail=f"端口 {req.port} 已被其他环境占用")
         rec = await mgr.start_instance(
@@ -83,6 +92,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ready_delay=req.ready_delay,
             fail_mode=req.fail_mode,
             ready_timeout=req.ready_timeout,
+            exit_delay=req.exit_delay,
             name=req.name,
         )
         return rec.to_dict()

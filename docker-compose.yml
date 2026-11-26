@@ -17,6 +17,7 @@ services:
       READY_TIMEOUT: "10"
       VERIFY_TIMEOUT: "5"
       STOP_GRACE: "4"
+      KILL_WAIT: "5"
       WEB_PORT: "8000"
     ports:
       - "8000:8000"

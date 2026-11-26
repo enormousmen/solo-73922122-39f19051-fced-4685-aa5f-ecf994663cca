@@ -67,6 +67,7 @@ class Instance:
     ready_timeout: float
     ready_delay: float
     fail_mode: str | None
+    exit_delay: float = 0.0
     state: str = "starting"
     port: int | None = None
     delivered_port: int | None = None
@@ -91,6 +92,7 @@ class Instance:
             "requested_port": self.requested_port,
             "ready_timeout": self.ready_timeout,
             "ready_delay": self.ready_delay,
+            "exit_delay": self.exit_delay,
             "fail_mode": self.fail_mode,
             "port": self.port,
             "delivered_port": self.delivered_port,
@@ -148,6 +150,9 @@ class InstanceManager:
         self.events: deque[dict[str, Any]] = deque(maxlen=400)
         self._runtime: dict[str, _ProcRuntime] = {}
         self._tasks: set[asyncio.Task] = set()
+        # 退出未确认而冻结端口后，看护“进程最终退出 -> 自动归还”的后台任务。
+        # 该任务独立于实例卡片存在，卡片被清除也照常回收。
+        self._reap_watches: dict[str, asyncio.Task] = {}
         self._seq = 0
         self._occ_seq = 0
 
@@ -176,6 +181,7 @@ class InstanceManager:
         ready_delay: float = 0.0,
         fail_mode: str | None = None,
         ready_timeout: float | None = None,
+        exit_delay: float = 0.0,
         name: str | None = None,
     ) -> Instance:
         self._seq += 1
@@ -183,6 +189,7 @@ class InstanceManager:
         timeout = float(ready_timeout if ready_timeout is not None else self.settings.ready_timeout)
         timeout = min(max(timeout, 0.5), 60.0)
         delay = min(max(float(ready_delay or 0.0), 0.0), 30.0)
+        late_exit = min(max(float(exit_delay or 0.0), 0.0), 30.0)
         rec = Instance(
             id=instance_id,
             seq=self._seq,
@@ -193,6 +200,7 @@ class InstanceManager:
             ready_timeout=timeout,
             ready_delay=delay,
             fail_mode=fail_mode,
+            exit_delay=late_exit,
         )
         self.instances[instance_id] = rec
         self.emit(
@@ -221,6 +229,8 @@ class InstanceManager:
         ]
         if rec.ready_delay > 0:
             cmd += ["--ready-delay", str(rec.ready_delay)]
+        if rec.exit_delay > 0:
+            cmd += ["--exit-delay", str(rec.exit_delay)]
         if rec.fail_mode == "crash":
             cmd += ["--crash"]
         elif rec.fail_mode == "hang":
@@ -470,10 +480,13 @@ class InstanceManager:
             rt = self._runtime.get(rec.id)
             if rt is not None:
                 code = await self._terminate_reap(rt)
+                port = rec.delivered_port or rec.port
                 if code is not None:
-                    port = rec.delivered_port or rec.port
                     if port is not None:
                         self.pool.release(port, rec.id)
+                elif port is not None:
+                    # 未确认退出：冻结端口，交给后台看护在真正退出后归还
+                    self._freeze_owned(rec, port)
             raise
         except Exception as exc:  # noqa: BLE001 - 调度器顶层兜底，不能让任务静默死掉
             rt = self._runtime.get(rec.id)
@@ -490,7 +503,10 @@ class InstanceManager:
                 rec.state = "reap_lost"
                 rec.error = f"调度器内部错误后无法确认子进程退出，端口 {port} 冻结未归还: {exc!r}"
                 rec.finished_at = time.time()
+                self._freeze_owned(rec, port)
                 self.emit("error", f"{rec.name} {rec.error}", rec.id)
+                rec.settled_event.set()
+                return
             rec.state = "failed"
             rec.error = f"调度器内部错误: {exc!r}"
             rec.finished_at = time.time()
@@ -524,8 +540,8 @@ class InstanceManager:
             if isinstance(report, dict):
                 rec.reports.appendleft(report)
             self.emit("success", f"{rec.name} 经 UDP 收到测温上报", rec.id, report=report)
-        elif name in {"crash", "hung", "waiting", "bound", "starting", "shutdown", "stopped_before_ready", "stopped_after_hang"}:
-            level = "warning" if name in {"crash", "hung"} else "debug"
+        elif name in {"crash", "exit_delayed", "hung", "waiting", "bound", "starting", "shutdown", "stopped_before_ready", "stopped_after_hang"}:
+            level = "warning" if name in {"crash", "exit_delayed", "hung"} else "debug"
             detail = evt.get("reason") or evt.get("path") or ""
             self._instance_event(rec, level, f"receiver:{name} {detail}".strip(), raw=evt)
 
@@ -626,7 +642,8 @@ class InstanceManager:
                 if proc.returncode is None:
                     self._try_signal(proc, proc.kill, "SIGKILL")
                 try:
-                    await asyncio.wait_for(rt.exit_task, timeout=5.0)
+                    # 必须用 shield：wait_for 超时会取消 exit_task，导致后续无法再确认退出
+                    await asyncio.wait_for(asyncio.shield(rt.exit_task), timeout=self.settings.kill_wait)
                 except asyncio.TimeoutError:
                     return None
         code = proc.returncode
@@ -645,8 +662,73 @@ class InstanceManager:
             f"按约定端口 {port} 保持占用、不予归还"
         )
         rec.finished_at = time.time()
+        self._freeze_owned(rec, port)
         self.emit("error", f"{rec.name} {rec.error}", rec.id)
         return True
+
+    def _freeze_owned(self, rec: Instance, port: int) -> None:
+        """仅当端口仍属于本实例（或已标记为本实例冻结）时才冻结，并挂退出看护。
+
+        避免“端口早已正常归还/分给新实例”后，迟到的异常处理又把别人的端口
+        重新登记为冻结。
+        """
+        if self.pool.owner_of(port) != rec.id and self.pool.frozen_of(port) != rec.id:
+            return
+        if self.pool.freeze(port, rec.id):
+            self._watch_frozen_exit(rec, port)
+
+    def _watch_frozen_exit(self, rec: Instance, port: int) -> None:
+        """冻结端口后继续等待子进程退出；退出后自动归还，不依赖实例卡片是否存在。
+
+        只按本实例（属主）收回端口：若端口已被新实例重新分配（理论上冻结期间
+        不可能），释放时的属主校验也会拒绝，绝不会误释放新实例的端口。
+        """
+        rt = self._runtime.get(rec.id)
+        if rt is None:
+            return
+        existing = self._reap_watches.get(rec.id)
+        if existing is not None and not existing.done():
+            return
+
+        async def _wait_exit() -> None:
+            try:
+                code = await asyncio.shield(rt.exit_task)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self.emit("warning", f"{rec.name} 冻结端口 {port} 的退出看护异常: {exc!r}", rec.id)
+                return
+            await self._drain_readers(rt)
+            self._release_frozen(rec, port, code)
+
+        task = asyncio.create_task(_wait_exit())
+        self._reap_watches[rec.id] = task
+
+        def _done(_t: asyncio.Task) -> None:
+            self._reap_watches.pop(rec.id, None)
+            # 卡片已被清除时不再有实例持有该运行时，回收后再移除登记
+            if rec.id not in self.instances:
+                self._runtime.pop(rec.id, None)
+
+        task.add_done_callback(_done)
+
+    def _release_frozen(self, rec: Instance, port: int, code: int) -> None:
+        """确认（原属主）子进程退出后解除冻结并归还端口。"""
+        released = self.pool.release(port, rec.id)
+        if released:
+            if rec.state == "reap_lost":
+                rec.state = "stopped" if rec.stop_requested else "failed"
+                rec.error = (
+                    f"子进程 pid={rec.pid} 已确认退出(code={code})，"
+                    f"此前冻结的端口 {port} 已自动归还端口池"
+                )
+            self.emit("success", f"{rec.name} 子进程已确认退出(code={code})，冻结的端口 {port} 自动归还", rec.id)
+        else:
+            self.emit(
+                "warning",
+                f"{rec.name} 子进程已退出(code={code})，但端口 {port} 已不属于本实例，未做释放",
+                rec.id,
+            )
 
     # ---------------------------------------------------------------- stop
     async def stop_instance(self, instance_id: str) -> Instance:
@@ -679,12 +761,19 @@ class InstanceManager:
                 else:
                     rec.state = "reap_lost"
                     rec.error = f"无法确认子进程 pid={rec.pid} 退出，端口 {port} 按约定保持占用、未归还"
+                    if port is not None:
+                        self._freeze_owned(rec, port)
                     self.emit("error", f"{rec.name} {rec.error}", rec.id)
                 rec.finished_at = time.time()
                 rec.settled_event.set()
         return rec
 
     async def remove_instance(self, instance_id: str) -> None:
+        """清除实例卡片。
+
+        清除只移除展示记录，不触碰端口属主/冻结登记：退出未确认的端口会继续
+        显示为冻结，并继续由 `_reap_watches` 在子进程真正退出后自动归还。
+        """
         rec = self.instances.get(instance_id)
         if rec is None:
             raise KeyError(instance_id)
@@ -692,7 +781,7 @@ class InstanceManager:
             raise RuntimeError("实例尚未停止，不能清除")
         self.instances.pop(instance_id, None)
         self._runtime.pop(instance_id, None)
-
+        # 冻结看护任务独立于卡片保留，这里不取消：等子进程退出后照常归还端口。
     # --------------------------------------------------------------- report
     async def send_report(self, instance_id: str, message: str | None = None, temperature_c: float | None = None) -> dict[str, Any]:
         rec = self.instances.get(instance_id)
@@ -781,6 +870,7 @@ class InstanceManager:
     # ------------------------------------------------------------ snapshot
     def port_snapshot(self) -> list[dict[str, Any]]:
         owner = self.pool.allocated()
+        frozen = self.pool.frozen()
         by_port_occ: dict[int, list[Occupier]] = {}
         for occ in self.occupiers.values():
             by_port_occ.setdefault(occ.port, []).append(occ)
@@ -791,7 +881,12 @@ class InstanceManager:
             owner_rec = self.instances.get(owner_id) if owner_id else None
             occs = by_port_occ.get(port, [])
             occ_protos = sorted({p for o in occs for p in o.protos})
-            if owner_rec is not None and owner_rec.state == "ready":
+            frozen_owner = frozen.get(port)
+            frozen_rec = self.instances.get(frozen_owner) if frozen_owner else None
+            if frozen_owner is not None:
+                # 冻结优先于一切：即使实例卡片已被清除，端口也必须继续显示为冻结
+                state = "frozen"
+            elif owner_rec is not None and owner_rec.state == "ready":
                 state = "delivered"
             elif owner_rec is not None:
                 state = "allocated"
@@ -806,6 +901,8 @@ class InstanceManager:
                     "owner_instance": owner_id,
                     "owner_name": owner_rec.name if owner_rec else None,
                     "owner_state": owner_rec.state if owner_rec else None,
+                    "frozen_owner": frozen_owner,
+                    "frozen_name": frozen_rec.name if frozen_rec else None,
                     "occupier_ids": [o.id for o in occs],
                     "occupier_protos": occ_protos,
                 }
@@ -826,6 +923,7 @@ class InstanceManager:
                 "ready_timeout": self.settings.ready_timeout,
                 "verify_timeout": self.settings.verify_timeout,
                 "stop_grace": self.settings.stop_grace,
+                "kill_wait": self.settings.kill_wait,
             },
             "counts": counts,
             "ports": self.port_snapshot(),
@@ -839,8 +937,16 @@ class InstanceManager:
         stop_tasks = [asyncio.create_task(self.stop_instance(iid)) for iid in list(self.instances)]
         if stop_tasks:
             await asyncio.wait(stop_tasks, timeout=self.settings.stop_grace + 10)
+        # 冻结实例已结算，stop_instance 会直接返回；这里对仍存活的子进程再补一次
+        # 协作关闭，尽量不把接收器留成孤儿进程（端口层面的冻结状态不影响关停）。
+        for rt in list(self._runtime.values()):
+            if rt.proc.returncode is None:
+                await self._request_exit(rt)
         for task in list(self._tasks):
             task.cancel()
+        for task in list(self._reap_watches.values()):
+            task.cancel()
+        self._reap_watches.clear()
         for occ in list(self.occupiers.values()):
             occ.close()
         self.occupiers.clear()

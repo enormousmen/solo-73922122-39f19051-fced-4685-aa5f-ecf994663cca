@@ -196,3 +196,27 @@ def test_udp_conflict_releases_already_bound_tcp_side():
         occupier.close()
         if proc.poll() is None:
             cooperative_stop(proc)
+
+
+def test_receiver_exits_when_stdin_closes_even_if_stderr_broken():
+    """父进程被强杀：stderr 管道已断裂时，stdin 关闭仍必须让接收器退出。
+
+    `request_stop()` 若先写 stderr 日志再置位停止事件，管道断裂会让
+    BrokenPipeError 在置位前抛出，接收器将永远挂住（真实产生过孤儿进程）。
+    这里先关闭父进程侧 stderr 读端制造断管，再关闭 stdin 触发回收。
+    """
+    port = find_free_ports(1)[0]
+    instance = "eof-" + uuid.uuid4().hex[:8]
+    proc = _spawn(port, instance, "--hang")
+    try:
+        wait_event(proc, "hung")
+        assert proc.stderr is not None
+        proc.stderr.close()  # 父进程侧关闭读端：子进程再写 stderr 会 BrokenPipe
+        time.sleep(0.2)
+        assert proc.stdin is not None
+        proc.stdin.close()  # 模拟父进程消失造成的 EOF
+        code = proc.wait(timeout=6)
+        assert code == 0
+    finally:
+        if proc.poll() is None:
+            cooperative_stop(proc)

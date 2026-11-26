@@ -42,12 +42,18 @@ _tcp_sock: socket.socket | None = None
 
 def emit(event: str, **fields: Any) -> None:
     record = {"event": event, "ts": round(time.time(), 3), **fields}
-    sys.stdout.write(json.dumps(record, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    try:
+        sys.stdout.write(json.dumps(record, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    except Exception:  # noqa: BLE001 - 父进程/管道已消失时不能因写事件而崩溃
+        pass
 
 
 def log(message: str) -> None:
-    print(f"[receiver pid={os.getpid()} inst={INSTANCE}] {message}", file=sys.stderr, flush=True)
+    try:
+        print(f"[receiver pid={os.getpid()} inst={INSTANCE}] {message}", file=sys.stderr, flush=True)
+    except Exception:  # noqa: BLE001 - 父进程/管道已消失时不能因写日志而崩溃
+        pass
 
 
 def _close_quiet(sock: socket.socket | None) -> None:
@@ -238,12 +244,19 @@ def bind_paths(bind_order: str) -> int:
 
 
 def request_stop(reason: str = "") -> None:
-    """线程/信号均可调用：置位停止事件并关闭 socket 打断阻塞调用。"""
-    if reason:
-        log(f"请求停止：{reason}")
+    """线程/信号均可调用：置位停止事件并关闭 socket 打断阻塞调用。
+
+    先置位、后写日志：父进程若被强杀，stderr 管道会断裂，写日志可能抛
+    BrokenPipeError；若先写日志就可能在置位前中断，接收器将永远等不到停止。
+    """
     _stop.set()
     _close_quiet(_tcp_sock)
     _close_quiet(_udp_sock)
+    if reason:
+        try:
+            log(f"请求停止：{reason}")
+        except Exception:  # noqa: BLE001 - 父进程已消失时日志不可写，不影响退出
+            pass
 
 
 def _stdin_watch() -> None:
@@ -282,6 +295,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--instance", required=True)
     parser.add_argument("--bind-order", choices=["udp-first", "tcp-first"], default="udp-first")
     parser.add_argument("--ready-delay", type=float, default=0.0, help="绑定前模拟慢启动秒数")
+    parser.add_argument(
+        "--exit-delay",
+        type=float,
+        default=0.0,
+        help="收到停止请求后再延迟多少秒才真正退出（模拟进程迟迟不退出，用于验证端口冻结/晚归还）",
+    )
     parser.add_argument("--crash", action="store_true", help="模拟启动即崩溃")
     parser.add_argument("--hang", action="store_true", help="模拟挂起：不绑定也不就绪，等待超时强杀")
     args = parser.parse_args(argv)
@@ -320,6 +339,10 @@ def main(argv: list[str] | None = None) -> int:
         emit("hung", instance=INSTANCE, port=PORT, reason="模拟挂起，不会绑定端口或回报就绪")
         log("进入模拟挂起，等待被终止")
         _stop.wait()
+        if args.exit_delay > 0:
+            # 收到停止请求后仍拖延退出：验证调度器在退出未确认时冻结端口
+            emit("exit_delayed", instance=INSTANCE, port=PORT, exit_delay=args.exit_delay)
+            time.sleep(args.exit_delay)
         emit("stopped_after_hang", instance=INSTANCE, port=PORT)
         return 0
 
